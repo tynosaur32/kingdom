@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-+ELaTnRaMWiYcwLUIZGAv1GYbCCptCr9DdLbLeROYk8=' blob:; style-src 'sha256-w4PZRr4o3E64PU6WIACt+RZ+mNM3UOLTeIQStQI8R0I=' blob:; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; manifest-src 'self'; connect-src 'self' https://ntfy.sh; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex,nofollow">
+<meta name="theme-color" content="#15171c">
+<title>Private</title>
+<link rel="icon" href="app_icon_180.png">
+<link rel="apple-touch-icon" href="app_icon_180.png">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Castle">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<style>
+[hidden]{display:none!important}
+body.kg-locked{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#15171c;color:#eceef2;font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+#kg-gate{box-sizing:border-box;width:100%;max-width:360px;padding:24px 20px}
+#kg-gate h1{font-size:22px;font-weight:600;margin:0 0 20px}
+#kg-gate label{display:block;margin:0 0 6px;font-size:15px}
+#kg-pw{box-sizing:border-box;width:100%;min-height:44px;padding:8px 12px;font:inherit;font-size:16px;color:inherit;background:#0e1014;border:1px solid #4a4f5a;border-radius:8px}
+#kg-gate .kg-tick{display:flex;align-items:center;gap:10px;min-height:44px;margin:12px 0}
+#kg-rem{width:22px;height:22px;margin:0}
+#kg-go{width:100%;min-height:44px;font:inherit;font-size:16px;font-weight:600;color:#15171c;background:#e8eaef;border:0;border-radius:8px}
+#kg-go:disabled{opacity:.6}
+#kg-msg{min-height:1.4em;margin:14px 0 0;color:#ffb4a8}
+#kg-busy{font-size:18px;text-align:center}
+</style>
+</head>
+<body class="kg-locked">
+<main id="kg-gate">
+<form id="kg-form" hidden>
+<h1>Private</h1>
+<label for="kg-pw">Passphrase</label>
+<input id="kg-pw" name="password" type="password" autocomplete="current-password" autocapitalize="none" spellcheck="false">
+<label class="kg-tick"><input id="kg-rem" type="checkbox" checked> Remember this device</label>
+<button id="kg-go" type="submit">Open</button>
+<p id="kg-msg" role="status" aria-live="polite"></p>
+</form>
+<p id="kg-busy" role="status">Opening…</p>
+</main>
+<div id="app" hidden></div>
+<script>
+(function () {
+  'use strict';
+  // Browser storage on this address is shared with another site. This page only ever touches these two keys.
+  var SAVED = 'kgk', SENT = 'kgsent';
+  var FILE_RE = /^f\/[0-9a-f]{8,64}\.bin$/;
+  var CHECK_MS = 180000;
+  var enc = new TextEncoder(), dec = new TextDecoder();
+  var api = null, current = null, openKey = null, listeners = [], checking = false;
+
+  function el(id) { return document.getElementById(id); }
+  function getItem(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function setItem(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+  function dropItem(k) { try { localStorage.removeItem(k); } catch (e) {} }
+
+  function toB64(bytes) {
+    var s = '';
+    for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return btoa(s);
+  }
+  function fromB64(text) {
+    var s = atob(text), out = new Uint8Array(s.length);
+    for (var i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+    return out;
+  }
+  function hex(bytes) {
+    return Array.prototype.map.call(bytes, function (b) { return (b < 16 ? '0' : '') + b.toString(16); }).join('');
+  }
+  // Same rule as the laptop: lower case, runs of spaces and underscores become one dash.
+  function norm(p) { return p.trim().toLowerCase().replace(/[\s_]+/g, '-'); }
+
+  function fail(kind) { var e = new Error(kind); e.kind = kind; return e; }
+  function words(e) {
+    switch (e && e.kind) {
+      case 'key': return 'That passphrase is wrong.';
+      case 'offline': return 'No connection. Check the network and try again.';
+      case 'gone': return 'The page is being updated. Try again in a minute.';
+      case 'app': return 'The page could not start. Try again later.';
+      default: return 'Something went wrong. Try again.';
+    }
+  }
+
+  // ---- network: same-address files only
+  async function get(path) {
+    var r;
+    try { r = await fetch(path, { cache: 'no-store', credentials: 'same-origin', redirect: 'error' }); }
+    catch (e) { throw fail('offline'); }
+    if (r.status === 404) throw fail('gone');
+    if (!r.ok) throw fail('server');
+    return r;
+  }
+  async function getJson(path) {
+    var r = await get(path);
+    try { return await r.json(); } catch (e) { throw fail('server'); }
+  }
+  async function getBytes(path) {
+    if (!FILE_RE.test(path)) throw fail('server');
+    var r = await get(path);
+    try { return new Uint8Array(await r.arrayBuffer()); } catch (e) { throw fail('offline'); }
+  }
+
+  // ---- keys and sealing (AES-256-GCM: 12-byte IV, then ciphertext and tag)
+  async function deriveRaw(pass) {
+    var k = await getJson('k.json');
+    if (!k || typeof k.salt !== 'string' || !(k.iter >= 100000)) throw fail('server');
+    var base = await crypto.subtle.importKey('raw', enc.encode(norm(pass)), 'PBKDF2', false, ['deriveBits']);
+    var bits = await crypto.subtle.deriveBits(
+      { name: 'PBKDF2', salt: fromB64(k.salt), iterations: k.iter, hash: 'SHA-256' }, base, 256);
+    return new Uint8Array(bits);
+  }
+  function aesKey(raw, use) { return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, [use]); }
+  async function unseal(key, box) {
+    try {
+      return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: box.slice(0, 12) }, key, box.slice(12)));
+    } catch (e) { throw fail('key'); }
+  }
+  async function seal(key, plain) {
+    var iv = crypto.getRandomValues(new Uint8Array(12));
+    var body = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, key, plain));
+    var out = new Uint8Array(12 + body.length);
+    out.set(iv);
+    out.set(body, 12);
+    return out;
+  }
+
+  // ---- the sealed files
+  async function mainName() {
+    var m = await getJson('m.json?t=' + Date.now());
+    if (!m || !FILE_RE.test(m.d)) throw fail('server');
+    return m.d;
+  }
+  async function readText(key, name) { return dec.decode(await unseal(key, await getBytes(name))); }
+  async function readDoc(key, name) {
+    var text = await readText(key, name), doc;
+    try { doc = JSON.parse(text); } catch (e) { throw fail('server'); }
+    if (!doc || doc.v !== 1 || !doc.data || !doc.app || !FILE_RE.test(doc.app.js) || !FILE_RE.test(doc.app.css)) {
+      throw fail('server');
+    }
+    return doc;
+  }
+  // A newer build deletes the files it replaced: if one has just gone, read m.json once more and retry.
+  async function openSite(raw) {
+    var key = await aesKey(raw, 'decrypt');
+    for (var tries = 0; ; tries++) {
+      try {
+        var name = await mainName();
+        var doc = await readDoc(key, name);
+        return { key: key, name: name, doc: doc, css: await readText(key, doc.app.css), js: await readText(key, doc.app.js) };
+      } catch (e) {
+        if (e.kind !== 'gone' || tries) throw e;
+      }
+    }
+  }
+
+  // ---- running the app (blob: is the only script and style source the policy allows besides this page)
+  function blobUrl(text, type) { return URL.createObjectURL(new Blob([text], { type: type })); }
+  function addStyle(css) {
+    return new Promise(function (done) {
+      var l = document.createElement('link');
+      l.rel = 'stylesheet';
+      l.href = blobUrl(css, 'text/css');
+      l.onload = l.onerror = function () { done(); };
+      document.head.appendChild(l);
+    });
+  }
+  function addScript(js) {
+    return new Promise(function (done, stop) {
+      var before = {};
+      Object.getOwnPropertyNames(window).forEach(function (n) { before[n] = true; });
+      var s = document.createElement('script'), url = blobUrl(js, 'text/javascript');
+      s.src = url;
+      s.onload = function () { URL.revokeObjectURL(url); done(entry(before)); };
+      s.onerror = function () { stop(fail('app')); };
+      document.head.appendChild(s);
+    });
+  }
+  // The app defines exactly one global with start(root, api). Its name is not written here: this page is
+  // public and carries no word about what is inside.
+  function entry(before) {
+    var names = Object.getOwnPropertyNames(window).filter(function (n) { return !before[n]; });
+    for (var i = 0; i < names.length; i++) {
+      var v = window[names[i]];
+      if (v && typeof v.start === 'function') return v;
+    }
+    return null;
+  }
+
+  // ---- answers sent from this phone
+  function readSent() {
+    try {
+      var s = JSON.parse(getItem(SENT) || '{}');
+      return s && typeof s === 'object' && !Array.isArray(s) ? s : {};
+    } catch (e) { return {}; }
+  }
+  function pruneSent() {
+    var s = readSent(), d = api && api.data, out = {}, changed = false, decided = {};
+    var ttl = ((d && d.mailbox && d.mailbox.ttl_h) || 3) * 3600000, now = Date.now();
+    ((d && d.approvals) || []).forEach(function (a) { if (a && a.status === 'decided') decided[a.id] = true; });
+    Object.keys(s).forEach(function (id) {
+      var e = s[id], at = e ? Date.parse(e.at) : NaN;
+      if (!e || decided[id] || !(now - at < ttl)) { changed = true; return; }
+      out[id] = { opt: e.opt, rev: e.rev, at: e.at };
+    });
+    if (changed) {
+      if (Object.keys(out).length) setItem(SENT, JSON.stringify(out)); else dropItem(SENT);
+    }
+    return out;
+  }
+  async function answer(id, rev, opt) {
+    var mb = api && api.data && api.data.mailbox;
+    if (!mb || !mb.server || !mb.topic || !mb.key) return { ok: false, word: 'Answers from the phone are not set up yet' };
+    var note = { v: 1, a: 'decide', id: String(id), rev: String(rev), opt: String(opt), ts: Date.now(),
+                 n: hex(crypto.getRandomValues(new Uint8Array(12))) };
+    // Padded with spaces to a whole 256 characters: the sealed note's size then says nothing about the answer.
+    var text = JSON.stringify(note);
+    text += ' '.repeat((256 - text.length % 256) % 256);
+    var body, r;
+    try {
+      body = 'k1.' + toB64(await seal(await aesKey(fromB64(mb.key), 'encrypt'), enc.encode(text)));
+    } catch (e) { return { ok: false, word: 'It could not be sealed' }; }
+    try {
+      r = await fetch(String(mb.server).replace(/\/+$/, '') + '/' + encodeURIComponent(mb.topic),
+        { method: 'POST', body: body, cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' });
+    } catch (e) { return { ok: false, word: 'No connection' }; }
+    if (!r.ok) return { ok: false, word: 'The mailbox did not take it' };
+    var s = pruneSent();
+    s[note.id] = { opt: note.opt, rev: note.rev, at: new Date().toISOString() };
+    setItem(SENT, JSON.stringify(s));
+    return { ok: true };
+  }
+
+  function lock() {
+    dropItem(SAVED);
+    location.reload();
+  }
+
+  function tell(data) {
+    listeners.slice().forEach(function (fn) {
+      try { fn(data); } catch (e) { setTimeout(function () { throw e; }); }
+    });
+  }
+
+  // ---- fresher data: every 3 minutes while the page is visible, and when it becomes visible again
+  async function check() {
+    if (checking || document.hidden || !openKey || !current) return;
+    checking = true;
+    try {
+      var name = await mainName();
+      if (name === current.name) return;
+      var doc = await readDoc(openKey, name);
+      if ((doc.app.js !== current.doc.app.js || doc.app.css !== current.doc.app.css) && getItem(SAVED)) {
+        location.reload();
+        return;
+      }
+      current = { name: name, doc: doc };
+      api.data = doc.data;
+      pruneSent();
+      tell(doc.data);
+    } catch (e) {
+      if (e.kind === 'key') {
+        dropItem(SAVED);
+        openKey = null;
+        el('app').textContent = '';
+        showGate('The passphrase has changed. Type the new one.');
+      }
+    } finally {
+      checking = false;
+    }
+  }
+
+  // ---- screens
+  function showGate(msg) {
+    document.body.classList.add('kg-locked');
+    el('app').hidden = true;
+    el('kg-gate').hidden = false;
+    el('kg-busy').hidden = true;
+    el('kg-form').hidden = false;
+    el('kg-go').disabled = false;
+    el('kg-msg').textContent = msg || '';
+  }
+  function showBusy() {
+    el('kg-form').hidden = true;
+    el('kg-busy').hidden = false;
+  }
+  function showApp() {
+    el('kg-gate').hidden = true;
+    el('app').hidden = false;
+    document.body.classList.remove('kg-locked');
+  }
+
+  async function unlockWith(raw, remember) {
+    var s = await openSite(raw);
+    if (remember) setItem(SAVED, toB64(raw));
+    openKey = s.key;
+    if (api) {   // the app already runs on this page (the passphrase changed while it was open)
+      if (s.doc.app.js !== current.doc.app.js || s.doc.app.css !== current.doc.app.css) { location.reload(); return; }
+      current = { name: s.name, doc: s.doc };
+      api.data = s.doc.data;
+      showApp();
+      tell(s.doc.data);
+      return;
+    }
+    current = { name: s.name, doc: s.doc };
+    api = { data: s.doc.data, answer: answer, sent: pruneSent, lock: lock,
+            onData: function (fn) { if (typeof fn === 'function') listeners.push(fn); } };
+    pruneSent();
+    await addStyle(s.css);
+    var app = await addScript(s.js);
+    if (!app) throw fail('app');
+    showApp();
+    app.start(el('app'), api);
+    setInterval(check, CHECK_MS);
+    document.addEventListener('visibilitychange', function () { if (!document.hidden) check(); });
+  }
+
+  async function fromSaved() {
+    var saved = getItem(SAVED), raw = null;
+    try { raw = saved ? fromB64(saved) : null; } catch (e) { raw = null; }
+    if (saved && (!raw || raw.length !== 32)) {
+      dropItem(SAVED);
+      showGate('The passphrase has changed. Type the new one.');
+      return;
+    }
+    if (!raw) { showGate(''); return; }
+    showBusy();
+    try {
+      await unlockWith(raw, false);
+    } catch (e) {
+      if (e.kind === 'key') {
+        dropItem(SAVED);
+        showGate('The passphrase has changed. Type the new one.');
+      } else {
+        showGate(words(e));   // the saved key stays: Open tries it again
+      }
+    }
+  }
+
+  async function submit(ev) {
+    ev.preventDefault();
+    var pass = el('kg-pw').value, remember = el('kg-rem').checked;
+    if (!pass.trim()) {
+      if (getItem(SAVED)) return fromSaved();
+      showGate('Type the passphrase.');
+      return;
+    }
+    el('kg-go').disabled = true;
+    showBusy();
+    try {
+      var raw = await deriveRaw(pass);
+      await unlockWith(raw, remember);
+      el('kg-pw').value = '';
+    } catch (e) {
+      showGate(words(e));
+    }
+  }
+
+  el('kg-form').addEventListener('submit', submit);
+  if (!window.crypto || !crypto.subtle) {
+    showGate('This page needs a secure connection.');
+  } else {
+    fromSaved();
+  }
+})();
+</script>
+</body>
+</html>

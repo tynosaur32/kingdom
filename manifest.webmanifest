@@ -1,0 +1,2 @@
+{"name":"Castle","short_name":"Castle","start_url":"./","scope":"./","display":"standalone","background_color":"#15171c","theme_color":"#15171c",
+ "icons":[{"src":"app_icon_180.png","sizes":"180x180","type":"image/png"},{"src":"app_icon_512.png","sizes":"512x512","type":"image/png","purpose":"any"}]}
